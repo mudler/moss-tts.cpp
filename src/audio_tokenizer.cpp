@@ -400,11 +400,15 @@ bool AudioTokenizer::encode(const std::vector<float>& wav,
         }
     }
     // x is now latent: ne0=latent_dim, ne1=T_latent.
-    struct ggml_tensor* code_t = quantize(ctx, quant_, x);  // ne0=NQ, ne1=T (i32)
-    ggml_set_output(code_t);
+    // One i32 (T,) column per codebook, read back and interleaved on the host:
+    // stacking them in-graph needs an i32 concat, which CUDA does not support.
+    std::vector<struct ggml_tensor*> code_cols = quantize_columns(ctx, quant_, x);
 
     auto* gf = ggml_new_graph_custom(ctx, 1u << 16, false);
-    ggml_build_forward_expand(gf, code_t);
+    for (auto* c : code_cols) {
+        ggml_set_output(c);
+        ggml_build_forward_expand(gf, c);
+    }
 
     auto set_inputs = [&]() {
         for (auto& p : pend)
@@ -412,14 +416,19 @@ bool AudioTokenizer::encode(const std::vector<float>& wav,
     };
     if (!compute_graph_with_inputs(gf, set_inputs)) return false;
 
-    int64_t NQ = code_t->ne[0], T = code_t->ne[1];
+    const int64_t NQ = (int64_t)code_cols.size();
+    const int64_t T = code_cols.empty() ? 0 : code_cols[0]->ne[0];
     if (T != T_latent) {
         std::fprintf(stderr, "audio_tokenizer: encode T mismatch %lld vs %lld\n",
                      (long long)T, (long long)T_latent);
     }
+    // Frame-major output: element (q + NQ*t).
     codes->resize((size_t)(NQ * T));
-    // ggml memory order is element (q + NQ*t) == frame-major already.
-    ggml_backend_tensor_get(code_t, codes->data(), 0, (size_t)(NQ * T) * sizeof(int32_t));
+    std::vector<int32_t> col((size_t)T);
+    for (int64_t q = 0; q < NQ; ++q) {
+        ggml_backend_tensor_get(code_cols[q], col.data(), 0, (size_t)T * sizeof(int32_t));
+        for (int64_t t = 0; t < T; ++t) (*codes)[(size_t)(q + NQ * t)] = col[(size_t)t];
+    }
     if (n_frames) *n_frames = (int)T;
     return true;
 }

@@ -15,6 +15,12 @@ struct QuantizerWeights {
 QuantizerWeights load_quantizer(const ModelLoader& ld, int n_quantizers,
                                 int codebook_size, int codebook_dim, int rvq_dim);
 // Encode: latent (feature=768, T) -> codes int32 (T, nq). Builds the graph.
+// Per-codebook code columns of quantize(): w.n_quantizers tensors, each (T,)
+// i32 argmax indices, in codebook order. Read them back individually when the
+// backend cannot concat i32 tensors (CUDA's concat is F32-only).
+std::vector<struct ggml_tensor*> quantize_columns(struct ggml_context* ctx,
+                                                 const QuantizerWeights& w,
+                                                 struct ggml_tensor* latent);
 struct ggml_tensor* quantize(struct ggml_context* ctx, const QuantizerWeights& w,
                              struct ggml_tensor* latent);
 // Decode: codes int32 (T, nq) -> latent (768, T).
