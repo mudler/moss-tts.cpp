@@ -58,6 +58,9 @@ Stored tensors (gguf, all f32 unless noted):
   ref.dec_stage.{k}  (C_k, T_k)        for k in 0..11 — each decoder module's output
   ref.audio_flat     (L,)              — flat interleaved waveform (C++ decode target)
   ref.audio_stereo   (2, L/2)          — final planar stereo waveform
+  ref.enc_wav_flat   (2*N,)            — seeded stereo waveform, interleaved L,R
+  ref.enc_codes      (nq, T_enc)  i32  — model.batch_encode codes for it (fp32)
+                                         (omitted with --enc-seconds 0)
 Metadata (u32): ref.nq, ref.n_frames, ref.downsample (3840), ref.channels (2),
   ref.code_dim (dequant feature dim), ref.audio_flat_len (L), ref.stereo_len (L/2).
 
@@ -77,7 +80,11 @@ CODES_SEED = 1234
 DOWNSAMPLE_DEFAULT = 3840
 CHANNELS_DEFAULT = 2
 NQ_DEFAULT = 32
-N_FRAMES_DEFAULT = 8
+# 40 frames = 3.2 s: longer than the shortest per-module attention windows
+# (1 s / 2 s), so a wrong window shows up in the gate. 8 frames (0.64 s) did not.
+N_FRAMES_DEFAULT = 40
+ENC_SECONDS_DEFAULT = 3.0
+ENC_SEED = 4321
 CODEBOOK_SIZE = 1024  # codes in [0, 1023]
 
 
@@ -211,6 +218,35 @@ def run(a) -> int:
           f"audio_flat=({L},) audio_stereo={tuple(audio_stereo_np.shape)}",
           file=sys.stderr)
 
+    # ---- ENCODE reference: a fixed, seeded stereo waveform -> codes ----
+    # Deterministic voiced-like signal (harmonics with vibrato, different L/R
+    # pitch, light seeded noise) so the encoder sees speech-like structure.
+    enc_codes_np = None
+    enc_wav_flat = None
+    enc_seconds = float(a.enc_seconds)
+    if enc_seconds > 0:
+        sr = int(getattr(model, "sampling_rate", 48000))
+        n = int(round(enc_seconds * sr))
+        n -= n % int(downsample)  # whole frames
+        t = np.arange(n, dtype=np.float64) / sr
+        rng = np.random.default_rng(ENC_SEED)
+        chans = []
+        for f0 in (140.0, 175.0):
+            ph = 2 * np.pi * np.cumsum(f0 * (1 + 0.03 * np.sin(2 * np.pi * 5 * t))) / sr
+            x = sum(np.sin(k * ph) / k for k in range(1, 12))
+            env = 0.5 * (1 + np.sin(2 * np.pi * 3.1 * t))
+            chans.append(0.15 * env * x + 0.01 * rng.standard_normal(n))
+        wav = torch.from_numpy(np.stack(chans).astype(np.float32))  # (2, n)
+        with torch.no_grad():
+            enc = model.batch_encode([wav], num_quantizers=nq)
+        T_enc = int(enc.audio_codes_lengths[0])
+        enc_codes_np = np.ascontiguousarray(
+            enc.audio_codes[:, 0, :T_enc].cpu().numpy().astype(np.int32))  # (nq, T)
+        enc_wav_flat = np.ascontiguousarray(
+            wav.numpy().T.reshape(-1), dtype=np.float32)  # interleaved L,R
+        print(f"[gen_codec_v2_reference] encode: {n} samples/ch -> codes "
+              f"{tuple(enc_codes_np.shape)}", file=sys.stderr)
+
     # ---- write the reference gguf ----
     os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
     w = gguf.GGUFWriter(a.out, "moss-codec-v2-ref")
@@ -228,6 +264,10 @@ def run(a) -> int:
         w.add_tensor(f"ref.dec_stage.{k}", stage_np[k])
     w.add_tensor("ref.audio_flat", audio_flat)
     w.add_tensor("ref.audio_stereo", audio_stereo_np)
+    if enc_codes_np is not None:
+        w.add_uint32("ref.enc_n_frames", int(enc_codes_np.shape[1]))
+        w.add_tensor("ref.enc_wav_flat", enc_wav_flat)
+        w.add_tensor("ref.enc_codes", enc_codes_np)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -251,6 +291,9 @@ def main() -> int:
                     help=f"number of code frames T (default {N_FRAMES_DEFAULT})")
     ap.add_argument("--nq", type=int, default=NQ_DEFAULT,
                     help=f"number of quantizers / codebooks (default {NQ_DEFAULT})")
+    ap.add_argument("--enc-seconds", type=float, default=ENC_SECONDS_DEFAULT,
+                    help="seconds of seeded stereo audio for the ENCODE reference "
+                         f"(default {ENC_SECONDS_DEFAULT}; 0 disables)")
     a = ap.parse_args()
     return run(a)
 

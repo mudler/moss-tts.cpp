@@ -63,6 +63,15 @@ struct Stage {
     TransformerWeights weights;          // for Transformer
 };
 
+// Per-module attention window (seconds) from a codec kwargs JSON list, as the
+// converter stores it verbatim in moss.at.{encoder,decoder}_kwargs. Returns one
+// entry per module (in order): that module's "context_duration", or `fallback`
+// (the global causal_transformer_context_duration) when it has none. The real
+// MOSS-Audio-Tokenizer-v2 sets 1/2/4/8/10/10 s on the encoder transformers and
+// 10/10/8/4/2/1 s on the decoder ones; upstream honors these per module.
+std::vector<double> parse_stage_context_durations(const std::string& kwargs_json,
+                                                  double fallback);
+
 class AudioTokenizer {
 public:
     bool load(const std::string& gguf_path);
