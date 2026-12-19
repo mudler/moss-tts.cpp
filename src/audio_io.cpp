@@ -60,4 +60,47 @@ std::vector<float> resample_linear(const std::vector<float>& in, int in_sr, int 
     }
     return out;
 }
+std::vector<float> to_codec_layout(const std::vector<float>& interleaved, int in_channels,
+                                   int in_sr, int out_sr, int out_channels) {
+    const int in_ch = in_channels > 0 ? in_channels : 1;
+    const int out_ch = out_channels > 1 ? 2 : 1;
+    const size_t frames = interleaved.size() / (size_t)in_ch;
+    std::vector<std::vector<float>> chans((size_t)in_ch);
+    for (int c = 0; c < in_ch; ++c) {
+        chans[c].resize(frames);
+        for (size_t f = 0; f < frames; ++f) chans[c][f] = interleaved[f * in_ch + c];
+        if (in_sr != out_sr) chans[c] = resample_linear(chans[c], in_sr, out_sr);
+    }
+    const size_t n = chans.empty() ? 0 : chans[0].size();
+    std::vector<float> out(n * (size_t)out_ch);
+    for (size_t f = 0; f < n; ++f) {
+        if (out_ch == 2) {
+            out[f * 2 + 0] = chans[0][f];
+            out[f * 2 + 1] = in_ch >= 2 ? chans[1][f] : chans[0][f];
+        } else {
+            float acc = 0.0f;
+            for (int c = 0; c < in_ch; ++c) acc += chans[c][f];
+            out[f] = acc / (float)in_ch;
+        }
+    }
+    return out;
+}
+bool load_wav_for_codec(const std::string& path, int codec_sr, int codec_channels,
+                        std::vector<float>* pcm) {
+    std::vector<float> inter;
+    int sr = 0, nch = 0;
+    if (!load_wav_stereo(path, &inter, &sr, &nch)) return false;
+    *pcm = to_codec_layout(inter, nch, sr, codec_sr, codec_channels);
+    return true;
+}
+std::vector<int32_t> first_codebooks(const std::vector<int32_t>& codes, int n_frames,
+                                     int nq, int keep) {
+    if (n_frames <= 0 || nq <= 0 || keep <= 0 || keep > nq ||
+        codes.size() < (size_t)n_frames * nq) return {};
+    std::vector<int32_t> out((size_t)n_frames * keep);
+    for (int t = 0; t < n_frames; ++t)
+        for (int i = 0; i < keep; ++i)
+            out[(size_t)t * keep + i] = codes[(size_t)t * nq + i];
+    return out;
+}
 }  // namespace moss

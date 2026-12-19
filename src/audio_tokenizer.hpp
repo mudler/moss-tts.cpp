@@ -63,11 +63,23 @@ struct Stage {
     TransformerWeights weights;          // for Transformer
 };
 
+// Per-module attention window (seconds) from a codec kwargs JSON list, as the
+// converter stores it verbatim in moss.at.{encoder,decoder}_kwargs. Returns one
+// entry per module (in order): that module's "context_duration", or `fallback`
+// (the global causal_transformer_context_duration) when it has none. The real
+// MOSS-Audio-Tokenizer-v2 sets 1/2/4/8/10/10 s on the encoder transformers and
+// 10/10/8/4/2/1 s on the decoder ones; upstream honors these per module.
+std::vector<double> parse_stage_context_durations(const std::string& kwargs_json,
+                                                  double fallback);
+
 class AudioTokenizer {
 public:
     bool load(const std::string& gguf_path);
     int  sample_rate() const { return sample_rate_; }
     int  num_quantizers() const { return n_quantizers_; }
+    // Channels encode() consumes / decode() produces, interleaved L,R,... :
+    // 2 for the stereo channel-interleaved MOSS-Audio-Tokenizer-v2, else 1.
+    int  channels() const { return (channel_interleave_ && channels_ > 1) ? channels_ : 1; }
     // wav -> codes row-major length T*nq (frame-major: frame0's nq codes, then
     // frame1...), n_frames=T. Input is f32 @ sample_rate(): for the Foundation
     // mono codec a flat mono buffer; for the Nano stereo "Cat" codec INTERLEAVED

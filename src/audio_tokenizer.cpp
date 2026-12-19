@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <limits>
 #include <vector>
 
@@ -229,6 +231,44 @@ bool build_tower(const ModelLoader& ld, const char* which, bool decoder,
 
 }  // namespace
 
+std::vector<double> parse_stage_context_durations(const std::string& json, double fallback) {
+    // Minimal scan of a JSON list of flat objects: split on top-level {...} and
+    // read the number after "context_duration" (if present) in each.
+    std::vector<double> out;
+    int depth = 0;
+    size_t start = std::string::npos;
+    bool in_str = false;
+    for (size_t i = 0; i < json.size(); ++i) {
+        const char c = json[i];
+        if (in_str) {
+            if (c == '\\') ++i;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == '{') {
+            if (depth++ == 0) start = i;
+        } else if (c == '}' && depth > 0) {
+            if (--depth == 0 && start != std::string::npos) {
+                const std::string obj = json.substr(start, i - start + 1);
+                double d = fallback;
+                const size_t k = obj.find("\"context_duration\"");
+                if (k != std::string::npos) {
+                    const size_t colon = obj.find(':', k);
+                    if (colon != std::string::npos) {
+                        char* end = nullptr;
+                        const double v = std::strtod(obj.c_str() + colon + 1, &end);
+                        if (end != obj.c_str() + colon + 1 && v > 0.0) d = v;
+                    }
+                }
+                out.push_back(d);
+                start = std::string::npos;
+            }
+        }
+    }
+    return out;
+}
+
 bool AudioTokenizer::load(const std::string& gguf_path) {
     if (!ld_.load(gguf_path)) {
         std::fprintf(stderr, "audio_tokenizer: failed to open %s\n", gguf_path.c_str());
@@ -276,22 +316,38 @@ bool AudioTokenizer::load(const std::string& gguf_path) {
     // checkpoint. On the Foundation mono codec factor==1 and
     // downsample_==patch_product, so the carried-forward value is byte-identical
     // to the old per-channel seed.
+    //
+    // Each transformer's window is ITS OWN kwargs "context_duration" (seconds)
+    // times its input frame-rate, falling back to the global context_seconds_
+    // only when a module has none (MossAudioTokenizerModel.__init__ pops
+    // context_duration per module). MOSS-Audio-Tokenizer-v2 uses 1/2/4/8/10/10 s
+    // (encoder) and 10/10/8/4/2/1 s (decoder); applying a flat 10 s everywhere
+    // made encode diverge from the reference after ~1 s of audio and decode
+    // drift after ~2 s.
+    std::vector<double> enc_ctx = parse_stage_context_durations(
+        ld_.get_str("moss.at.encoder_kwargs"), context_seconds_);
+    std::vector<double> dec_ctx = parse_stage_context_durations(
+        ld_.get_str("moss.at.decoder_kwargs"), context_seconds_);
+    if (enc_ctx.size() != encoder_.size()) enc_ctx.assign(encoder_.size(), context_seconds_);
+    if (dec_ctx.size() != decoder_.size()) dec_ctx.assign(decoder_.size(), context_seconds_);
     double fr = (double)sample_rate_ * chan_factor;
-    for (auto& s : encoder_) {
+    for (size_t i = 0; i < encoder_.size(); ++i) {
+        Stage& s = encoder_[i];
         if (s.kind == Stage::Patch) {
             fr /= s.patch_size;
         } else {
-            s.cfg.context = (int)std::lround(fr * context_seconds_);
+            s.cfg.context = (int)std::lround(fr * enc_ctx[i]);
         }
     }
     // Decoder resumes from the encoder's final latent frame-rate `fr` (== the
     // interleaved patch-product reduction, 12.5 Hz on the real stereo config);
     // each patch_up with ratio p multiplies frame_rate back up.
-    for (auto& s : decoder_) {
+    for (size_t i = 0; i < decoder_.size(); ++i) {
+        Stage& s = decoder_[i];
         if (s.kind == Stage::Patch) {
             fr *= s.patch_size;
         } else {
-            s.cfg.context = (int)std::lround(fr * context_seconds_);
+            s.cfg.context = (int)std::lround(fr * dec_ctx[i]);
         }
     }
 
@@ -344,11 +400,15 @@ bool AudioTokenizer::encode(const std::vector<float>& wav,
         }
     }
     // x is now latent: ne0=latent_dim, ne1=T_latent.
-    struct ggml_tensor* code_t = quantize(ctx, quant_, x);  // ne0=NQ, ne1=T (i32)
-    ggml_set_output(code_t);
+    // One i32 (T,) column per codebook, read back and interleaved on the host:
+    // stacking them in-graph needs an i32 concat, which CUDA does not support.
+    std::vector<struct ggml_tensor*> code_cols = quantize_columns(ctx, quant_, x);
 
     auto* gf = ggml_new_graph_custom(ctx, 1u << 16, false);
-    ggml_build_forward_expand(gf, code_t);
+    for (auto* c : code_cols) {
+        ggml_set_output(c);
+        ggml_build_forward_expand(gf, c);
+    }
 
     auto set_inputs = [&]() {
         for (auto& p : pend)
@@ -356,14 +416,19 @@ bool AudioTokenizer::encode(const std::vector<float>& wav,
     };
     if (!compute_graph_with_inputs(gf, set_inputs)) return false;
 
-    int64_t NQ = code_t->ne[0], T = code_t->ne[1];
+    const int64_t NQ = (int64_t)code_cols.size();
+    const int64_t T = code_cols.empty() ? 0 : code_cols[0]->ne[0];
     if (T != T_latent) {
         std::fprintf(stderr, "audio_tokenizer: encode T mismatch %lld vs %lld\n",
                      (long long)T, (long long)T_latent);
     }
+    // Frame-major output: element (q + NQ*t).
     codes->resize((size_t)(NQ * T));
-    // ggml memory order is element (q + NQ*t) == frame-major already.
-    ggml_backend_tensor_get(code_t, codes->data(), 0, (size_t)(NQ * T) * sizeof(int32_t));
+    std::vector<int32_t> col((size_t)T);
+    for (int64_t q = 0; q < NQ; ++q) {
+        ggml_backend_tensor_get(code_cols[q], col.data(), 0, (size_t)T * sizeof(int32_t));
+        for (int64_t t = 0; t < T; ++t) (*codes)[(size_t)(q + NQ * t)] = col[(size_t)t];
+    }
     if (n_frames) *n_frames = (int)T;
     return true;
 }

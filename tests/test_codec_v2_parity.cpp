@@ -1,4 +1,5 @@
-// Env-gated DECODE parity gate for the REAL MOSS-Audio-Tokenizer-v2 codec.
+// Env-gated DECODE (+ ENCODE, when the ref has it) parity gate for the REAL
+// MOSS-Audio-Tokenizer-v2 codec.
 //
 // Replays OUR native AudioTokenizer::decode on the EXACT fixed, seeded codes the
 // upstream dumper (scripts/gen_codec_v2_reference.py) fed to the real
@@ -143,5 +144,51 @@ int main() {
         return 1;
     }
     std::printf("codec-v2 decode parity OK\n");
+
+    // ---- ENCODE gate (optional: refs written by an older dumper lack it) ----
+    // Our AudioTokenizer::encode on the exact interleaved waveform the dumper
+    // fed to model.batch_encode, compared code-for-code. Encode is a chain of
+    // argmax/sign decisions, so tiny f32 differences can flip an occasional
+    // fine code; the coarse codebook (q0) must match on (nearly) every frame.
+    auto* rew = ref.tensor("ref.enc_wav_flat");
+    auto* rec = ref.tensor("ref.enc_codes");
+    if (!rew || !rec) {
+        std::printf("  (no ref.enc_* tensors: encode gate skipped; regenerate the ref)\n");
+        return 0;
+    }
+    const int enc_T = (int)ref.get_u32("ref.enc_n_frames", 0);
+    std::vector<float> enc_wav;
+    std::vector<int32_t> enc_ref;
+    if (!moss::read_tensor_f32(rew, &enc_wav)) return fail("read ref.enc_wav_flat failed");
+    if (!moss::read_tensor_i32(rec, &enc_ref)) return fail("read ref.enc_codes failed");
+    if (enc_T <= 0 || enc_ref.size() != (size_t)nq * enc_T) return fail("bad ref.enc_codes shape");
+
+    std::vector<int32_t> enc_ours;
+    int enc_frames = 0;
+    if (!tok.encode(enc_wav, &enc_ours, &enc_frames)) return fail("encode failed");
+    const int our_nq = enc_frames > 0 ? (int)(enc_ours.size() / (size_t)enc_frames) : 0;
+    std::printf("  encode: frames ours=%d ref=%d, codes/frame ours=%d ref=%d\n",
+                enc_frames, enc_T, our_nq, nq);
+    if (enc_frames != enc_T || our_nq < nq) return fail("encode shape mismatch");
+
+    int q0_match = 0, all_match = 0, first_bad = -1;
+    for (int t = 0; t < enc_T; ++t) {
+        bool all = true;
+        for (int q = 0; q < nq; ++q) {
+            const bool eq = enc_ours[(size_t)t * our_nq + q] == enc_ref[(size_t)q * enc_T + t];
+            if (q == 0 && eq) ++q0_match;
+            all = all && eq;
+        }
+        if (all) ++all_match;
+        else if (first_bad < 0) first_bad = t;
+    }
+    const double q0_rate = (double)q0_match / enc_T;
+    std::printf("  encode: q0 match %.3f, all-%d match %.3f, first mismatching frame %d\n",
+                q0_rate, nq, (double)all_match / enc_T, first_bad);
+    if (q0_rate < 0.98) {
+        std::fprintf(stderr, "encode parity FAIL: q0 match %.3f < 0.98\n", q0_rate);
+        return 1;
+    }
+    std::printf("codec-v2 encode parity OK\n");
     return 0;
 }

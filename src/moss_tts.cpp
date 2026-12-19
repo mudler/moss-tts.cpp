@@ -16,6 +16,7 @@ Codec::~Codec() = default;  // AudioTokenizer complete here
 bool Codec::load(const std::string& p) { return impl_->load(p); }
 int  Codec::sample_rate() const { return impl_->sample_rate(); }
 int  Codec::num_quantizers() const { return impl_->num_quantizers(); }
+int  Codec::channels() const { return impl_->channels(); }
 bool Codec::encode(const std::vector<float>& wav, std::vector<int32_t>* codes, int* n) { return impl_->encode(wav, codes, n); }
 bool Codec::decode(const std::vector<int32_t>& codes, int n, std::vector<float>* wav, int nq) { return impl_->decode(codes, n, wav, nq); }
 bool Codec::reconstruct(const std::vector<float>& wav, std::vector<float>* out) { return impl_->reconstruct(wav, out); }

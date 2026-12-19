@@ -19,9 +19,10 @@ QuantizerWeights load_quantizer(const ModelLoader& ld, int nq, int cs, int cd, i
         w.codebooks.push_back(ld.tensor(b+"codebook.weight")); }
     return w;
 }
-struct ggml_tensor* quantize(struct ggml_context* ctx, const QuantizerWeights& w, struct ggml_tensor* latent) {
+std::vector<struct ggml_tensor*> quantize_columns(struct ggml_context* ctx, const QuantizerWeights& w,
+                                                 struct ggml_tensor* latent) {
     struct ggml_tensor* residual = linear(ctx, w.input_proj_w, w.input_proj_b, latent); // (rvq, T)
-    std::vector<struct ggml_tensor*> cols;
+    std::vector<struct ggml_tensor*> idxs;
     for (int i=0;i<w.n_quantizers;++i){
         struct ggml_tensor* ze = linear(ctx, w.in_proj_w[i], w.in_proj_b[i], residual); // (cd, T)
         struct ggml_tensor* e  = l2norm_rows(ctx, ze);                                  // (cd, T)
@@ -31,12 +32,20 @@ struct ggml_tensor* quantize(struct ggml_context* ctx, const QuantizerWeights& w
         // Exact ties are effectively impossible with L2-normalized real codebooks, but keep this
         // in mind if a single real-model code ever diverges from the reference.
         struct ggml_tensor* idx = ggml_argmax(ctx, sim);                                 // (T,) i32
-        // Stack so result is ggml ne0=nq, ne1=T (== numpy (T, nq), matching ref).
-        cols.push_back(ggml_reshape_2d(ctx, idx, 1, idx->ne[0]));                         // (1, T)
+        idxs.push_back(idx);
         struct ggml_tensor* sel = ggml_get_rows(ctx, w.codebooks[i], idx);               // (cd, T)
         struct ggml_tensor* zq  = linear(ctx, w.out_proj_w[i], w.out_proj_b[i], sel);     // (rvq, T)
         residual = ggml_sub(ctx, residual, zq);
     }
+    return idxs;
+}
+struct ggml_tensor* quantize(struct ggml_context* ctx, const QuantizerWeights& w, struct ggml_tensor* latent) {
+    // Stack so result is ggml ne0=nq, ne1=T (== numpy (T, nq), matching ref).
+    // NOTE: concat of i32 is CPU-only in ggml; AudioTokenizer::encode uses
+    // quantize_columns() + host-side interleave so it also runs on CUDA.
+    std::vector<struct ggml_tensor*> cols;
+    for (auto* idx : quantize_columns(ctx, w, latent))
+        cols.push_back(ggml_reshape_2d(ctx, idx, 1, idx->ne[0]));                         // (1, T)
     struct ggml_tensor* codes = cols[0];
     for (int i=1;i<w.n_quantizers;++i) codes = ggml_concat(ctx, codes, cols[i], 0);       // (nq, T)
     return codes;

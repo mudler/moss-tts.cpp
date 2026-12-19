@@ -91,18 +91,33 @@ bool LocalTTS::tts(const std::string& text, const LocalTtsOpts& opts, std::vecto
     std::vector<int32_t> ref_codes;
     int T_ref = 0;
     if (!opts.reference_wav.empty()) {
-        std::vector<float> rw;
-        int sr = 0;
-        if (!load_wav(opts.reference_wav, &rw, &sr)) {
+        // Mirror the upstream processor (encode_audios_from_wav): the v1.5 codec
+        // (MOSS-Audio-Tokenizer-v2) is stereo with channel interleave, so encode()
+        // needs INTERLEAVED L/R at the codec rate (mono duplicated), loudness-
+        // normalized to -20 dBFS (+/-3 dB). Loading through the mono load_wav()
+        // made the encoder read consecutive mono samples as L/R pairs: the
+        // reference was heard at 2x speed and half its length.
+        std::vector<float> inter;
+        int sr = 0, nch = 0;
+        if (!load_wav_stereo(opts.reference_wav, &inter, &sr, &nch)) {
             MOSS_LOGE("LocalTTS::tts: failed to load reference wav '%s'",
                       opts.reference_wav.c_str());
             return false;
         }
-        if (sr != codec_->sample_rate()) {
-            rw = resample_linear(rw, sr, codec_->sample_rate());
-        }
-        if (!codec_->encode(rw, &ref_codes, &T_ref)) {
+        std::vector<float> rw = to_codec_layout(inter, nch, sr, codec_->sample_rate(),
+                                                num_audio_channels() > 1 ? 2 : 1);
+        loudness_normalize(rw, -20.0f);
+        std::vector<int32_t> full_codes;  // frame-major, every codebook
+        if (!codec_->encode(rw, &full_codes, &T_ref)) {
             MOSS_LOGE("LocalTTS::tts: failed to encode reference wav");
+            return false;
+        }
+        // encode() returns all codebooks (32 on v2); the prompt builder reads rows
+        // of nvq (12 on v1.5), as upstream encodes with num_quantizers=n_vq.
+        const int nq = T_ref > 0 ? (int)(full_codes.size() / (size_t)T_ref) : 0;
+        ref_codes = first_codebooks(full_codes, T_ref, nq, nvq);
+        if (T_ref > 0 && ref_codes.empty()) {
+            MOSS_LOGE("LocalTTS::tts: reference has %d codes/frame < n_vq=%d", nq, nvq);
             return false;
         }
     }

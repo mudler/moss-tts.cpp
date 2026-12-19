@@ -61,15 +61,12 @@ bool load_codec(int argc, char** argv, moss::Codec* codec, const char** model_ou
 }
 
 // Load a WAV and resample it to the codec's sample rate if needed.
+// Loads in the codec's own layout: interleaved stereo for the v2 codec (mono
+// input duplicated to L=R), mono for mono codecs, at the codec sample rate.
 bool load_input_wav(const char* path, const moss::Codec& codec, std::vector<float>* pcm) {
-    int sr = 0;
-    if (!moss::load_wav(path, pcm, &sr)) {
+    if (!moss::load_wav_for_codec(path, codec.sample_rate(), codec.channels(), pcm)) {
         std::fprintf(stderr, "error: failed to load wav '%s'\n", path);
         return false;
-    }
-    const int target = codec.sample_rate();
-    if (sr != target) {
-        *pcm = moss::resample_linear(*pcm, sr, target);
     }
     return true;
 }
@@ -79,6 +76,7 @@ int cmd_info(int argc, char** argv) {
     if (!load_codec(argc, argv, &codec, nullptr)) return 1;
     std::printf("sample_rate=%d\n", codec.sample_rate());
     std::printf("num_quantizers=%d\n", codec.num_quantizers());
+    std::printf("channels=%d\n", codec.channels());
     return 0;
 }
 
@@ -100,7 +98,7 @@ int cmd_reconstruct(int argc, char** argv) {
         std::fprintf(stderr, "error: reconstruct failed\n");
         return 1;
     }
-    if (!moss::save_wav(out, recon, codec.sample_rate())) {
+    if (!moss::save_wav(out, recon, codec.sample_rate(), codec.channels())) {
         std::fprintf(stderr, "error: failed to write wav '%s'\n", out);
         return 1;
     }
@@ -203,7 +201,7 @@ int cmd_decode(int argc, char** argv) {
         std::fprintf(stderr, "error: decode failed\n");
         return 1;
     }
-    if (!moss::save_wav(out, pcm, codec.sample_rate())) {
+    if (!moss::save_wav(out, pcm, codec.sample_rate(), codec.channels())) {
         std::fprintf(stderr, "error: failed to write wav '%s'\n", out);
         return 1;
     }
