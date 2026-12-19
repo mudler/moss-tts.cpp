@@ -26,6 +26,9 @@ public:
     bool load(const std::string& gguf_path);
     int  sample_rate() const;
     int  num_quantizers() const;
+    // Interleaved channels encode() expects and decode()/reconstruct() return:
+    // 2 for the stereo MOSS-Audio-Tokenizer-v2, 1 for mono codecs.
+    int  channels() const;
     bool encode(const std::vector<float>& wav, std::vector<int32_t>* codes, int* n_frames);
     // n_quantizers<0 (default) decodes with all num_quantizers() codebooks;
     // n_quantizers=k>=1 is a first-k lower-bitrate decode (codes length n_frames*k).

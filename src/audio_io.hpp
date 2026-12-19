@@ -24,6 +24,11 @@ std::vector<float> resample_linear(const std::vector<float>& in, int in_sr, int 
 // interleave), whose encode() consumes INTERLEAVED L/R samples.
 std::vector<float> to_codec_layout(const std::vector<float>& interleaved, int in_channels,
                                    int in_sr, int out_sr, int out_channels);
+// Load a WAV for a codec: any channel count / rate in, `codec_channels`
+// interleaved at `codec_sr` out (see to_codec_layout). For the stereo v2
+// codec this keeps L/R (mono is duplicated) instead of downmixing.
+bool load_wav_for_codec(const std::string& path, int codec_sr, int codec_channels,
+                        std::vector<float>* pcm);
 // Keep the first `keep` codebooks of frame-major codes holding `nq` per frame
 // (codec encode() returns every codebook; a model reads rows of its own n_vq).
 std::vector<int32_t> first_codebooks(const std::vector<int32_t>& codes, int n_frames,

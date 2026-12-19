@@ -85,6 +85,14 @@ std::vector<float> to_codec_layout(const std::vector<float>& interleaved, int in
     }
     return out;
 }
+bool load_wav_for_codec(const std::string& path, int codec_sr, int codec_channels,
+                        std::vector<float>* pcm) {
+    std::vector<float> inter;
+    int sr = 0, nch = 0;
+    if (!load_wav_stereo(path, &inter, &sr, &nch)) return false;
+    *pcm = to_codec_layout(inter, nch, sr, codec_sr, codec_channels);
+    return true;
+}
 std::vector<int32_t> first_codebooks(const std::vector<int32_t>& codes, int n_frames,
                                      int nq, int keep) {
     if (n_frames <= 0 || nq <= 0 || keep <= 0 || keep > nq ||
